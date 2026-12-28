@@ -2463,7 +2463,7 @@ local function mainStep(dt)
             end
         end
         CLG.e.t = onEdge and (CLG.e.t + dt) or 0
-        local ekT = onEdge and math.clamp((CLG.e.t - CFG.EdgeWait) / 0.3, 0, 1) or 0
+        local ekT = 0 -- Desativa a pose sentada automática ao ficar parado.
         CLG.e.k = CLG.e.k + (ekT - CLG.e.k) * math.min(dt * 9, 1)
         -- bateu numa parede no ar ou correndo: corre nela
         if air or sprintHeld or sprintToggle then
