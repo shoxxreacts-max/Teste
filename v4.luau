@@ -123,6 +123,11 @@ local CFG = {
     SwingAnimId = "",     -- FILL: "rbxassetid://..." de uma animação (emote) em loop
 }
 
+-- ===== CONFIGURAÇÕES DE SYNC (cole no topo, após o CFG = {...}) =====
+local SYNC_ENABLED = true
+local SYNC_RATE = 0.05       -- 20Hz (limite seguro de replicação do Roblox)
+local SMOOTHING = 12         -- Fator de suavização visual (10-15 é o ponto ideal)
+
 if _G.SPIDER_UNLOAD then pcall(_G.SPIDER_UNLOAD) end
 
 local Players = game:GetService("Players")
@@ -3379,6 +3384,172 @@ task.spawn(function()
     end
 end)
 
+-- ===== SYNC MULTIPLAYER FLUIDO (via atributos de tabela nativos) =====
+-- Cole este bloco LOGO ANTES do _G.SPIDER_UNLOAD = function()
+if SYNC_ENABLED then
+    local RunService = game:GetService("RunService")
+    local syncProxies = {}
+    local lastSync = 0
+
+    -- Captura o estado mínimo necessário
+    local function captureSyncState()
+        local char, hrp, hum = refs()
+        if not hrp then return nil end
+        return {
+            cframe = {hrp.CFrame:GetComponents()},
+            vel = {hrp.AssemblyLinearVelocity.X, hrp.AssemblyLinearVelocity.Y, hrp.AssemblyLinearVelocity.Z},
+            mode = mode,
+            diving = diving,
+            anchorPos = anchor and {anchor.Position.X, anchor.Position.Y, anchor.Position.Z} or nil
+        }
+    end
+
+    -- Cria o proxy visual
+    local function createSyncProxy(player)
+        local char = player.Character
+        if not char then return nil end
+        local proxyChar = char:Clone()
+        proxyChar.Name = player.Name .. "_SyncProxy"
+        proxyChar.Archivable = false
+        
+        for _, desc in pairs(proxyChar:GetDescendants()) do
+            if desc:IsA("Script") or desc:IsA("LocalScript") or desc:IsA("Animator") then
+                desc:Destroy()
+            elseif desc:IsA("BasePart") then
+                desc.CanCollide = false
+                desc.Transparency = 0.6
+            end
+        end
+        proxyChar.Parent = workspace
+        
+        local hrp = proxyChar:FindFirstChild("HumanoidRootPart")
+        if not hrp then
+            proxyChar:Destroy()
+            return nil
+        end
+        
+        local webAnchor = Instance.new("Part")
+        webAnchor.Size = Vector3.new(0.25, 0.25, 0.25)
+        webAnchor.Transparency = 0.4
+        webAnchor.Anchored = true
+        webAnchor.CanCollide = false
+        webAnchor.Material = Enum.Material.Neon
+        webAnchor.Color = Color3.fromRGB(240, 240, 240)
+        webAnchor.Parent = fx
+        
+        return { 
+            model = proxyChar, 
+            root = hrp, 
+            webAnchor = webAnchor, 
+            player = player, 
+            lastUpdate = os.clock() 
+        }
+    end
+
+    -- Remove o proxy
+    local function removeSyncProxy(userId)
+        local proxy = syncProxies[userId]
+        if proxy then
+            if proxy.model then proxy.model:Destroy() end
+            if proxy.webAnchor then proxy.webAnchor:Destroy() end
+            syncProxies[userId] = nil
+        end
+    end
+
+    -- 1. LOOP DE REDE (20Hz): Envia e recebe dados brutos
+    task.spawn(function()
+        while alive and SYNC_ENABLED do
+            local now = os.clock()
+            if now - lastSync >= SYNC_RATE then
+                lastSync = now
+
+                -- Envia meu estado (tabela nativa, sem JSON)
+                local state = captureSyncState()
+                if state then
+                    local char = LP.Character
+                    if char then
+                        char:SetAttribute("SpiderSync", state)
+                    end
+                end
+
+                -- Recebe estados dos outros
+                local activeIds = {}
+                for _, player in pairs(Players:GetPlayers()) do
+                    if player ~= LP and player.Character then
+                        local state = player.Character:GetAttribute("SpiderSync")
+                        if state and type(state) == "table" then
+                            local userId = player.UserId
+                            activeIds[userId] = true
+                            
+                            if not syncProxies[userId] then
+                                syncProxies[userId] = createSyncProxy(player)
+                            end
+                            
+                            if syncProxies[userId] then
+                                -- Define os alvos para o loop visual interpolar
+                                local p = syncProxies[userId]
+                                p.targetCFrame = CFrame.new(unpack(state.cframe))
+                                p.targetVel = Vector3.new(unpack(state.vel))
+                                p.targetAnchor = state.anchorPos and Vector3.new(unpack(state.anchorPos)) or nil
+                                p.lastUpdate = now
+                            end
+                        end
+                    end
+                end
+
+                -- Limpeza de proxies inativos
+                for userId, proxy in pairs(syncProxies) do
+                    if not activeIds[userId] or (now - proxy.lastUpdate > 4.0) then
+                        removeSyncProxy(userId)
+                    end
+                end
+            end
+            task.wait(0.01)
+        end
+    end)
+
+    -- 2. LOOP VISUAL (60+ FPS): Interpolação suave independente de frame rate
+    local visualConn = RunService.Heartbeat:Connect(function(dt)
+        for userId, proxy in pairs(syncProxies) do
+            if proxy.targetCFrame and proxy.root then
+                -- Fator de suavização baseado no delta time (evita jitter em FPS variados)
+                local alpha = 1 - math.exp(-SMOOTHING * dt)
+                
+                -- Interpola a posição/rotação suavemente
+                proxy.root.CFrame = proxy.root.CFrame:Lerp(proxy.targetCFrame, alpha)
+                
+                -- Interpola a velocidade para evitar trancos físicos
+                if proxy.targetVel then
+                    proxy.root.AssemblyLinearVelocity = proxy.root.AssemblyLinearVelocity:Lerp(proxy.targetVel, alpha)
+                end
+                
+                -- Interpola a âncora da teia (um pouco mais rápida para não atrasar o visual)
+                if proxy.targetAnchor and proxy.webAnchor then
+                    proxy.webAnchor.Position = proxy.webAnchor.Position:Lerp(proxy.targetAnchor, alpha * 1.5)
+                end
+            end
+        end
+    end)
+    table.insert(conns, visualConn)
+
+    -- Limpa ao sair
+    table.insert(conns, Players.PlayerRemoving:Connect(function(player)
+        removeSyncProxy(player.UserId)
+    end))
+
+    -- Limpa meu atributo ao descarregar
+    local originalUnload = _G.SPIDER_UNLOAD
+    _G.SPIDER_UNLOAD = function()
+        if LP.Character then
+            LP.Character:SetAttribute("SpiderSync", nil)
+        end
+        if originalUnload then originalUnload() end
+    end
+
+    print("[Spider] Sync module online (FLUIDO via atributos de tabela nativos)")
+end
+
+-- ===== UNLOAD E FINALIZAÇÃO =====
 _G.SPIDER_UNLOAD = function()
     alive = false
     dbg.hold = false
@@ -3403,7 +3574,10 @@ task.delay(3, function()
     print("[Spider] " .. txt)
     local n = 0
     for _ in pairs(joints) do n = n + (1) end
-    if n == 0 and setclipboard then pcall(setclipboard, txt) print("[Spider] nenhuma junta achada: o relatório do personagem foi copiado para a área de transferência") end
+    if n == 0 and setclipboard then 
+        pcall(setclipboard, txt) 
+        print("[Spider] nenhuma junta achada: o relatório do personagem foi copiado para a área de transferência") 
+    end
     pcall(function()
         if writefile then
             if makefolder and isfolder and not isfolder("GameDump") then makefolder("GameDump") end
@@ -3411,4 +3585,18 @@ task.delay(3, function()
         end
     end)
 end)
+
 print("[Spider] pronto: E teia | Q zip to point | X web zip | C mergulho | R truque | Shift correr (liga/desliga) | F parede | Z liga/desliga tudo | End sair")
+
+-- teste de comunicação
+task.spawn(function()
+    task.wait(3)
+    local HttpService = game:GetService("HttpService")
+    local ok, err = pcall(function()
+        local response = HttpService:GetAsync("http://localhost:3000/status")
+        print("[TESTE] servidor respondeu: " .. response)
+    end)
+    if not ok then
+        print("[TESTE] erro: " .. tostring(err))
+    end
+end)
